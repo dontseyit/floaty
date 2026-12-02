@@ -25,6 +25,9 @@ HW-566 Servo Headers (S / V / G):
 1. **Build & Flash**: Open in PlatformIO, select `esp32-c3-devkitm-1` environment, build and upload.
 
 2. **Connect**: The board creates its own WiFi network `FLOATY-SERVO` (password: `servotest123`).
+   It has no internet, and phones notice:
+   - **Android**: when "No internet access" pops up, pick **Stay connected / Keep Wi-Fi** and tick "Don't ask again". If mobile data is on and you skip this, Android sends traffic over mobile data and `192.168.4.1` won't load. Also turn off "Switch to mobile data" (Samsung) / "Adaptive connectivity" (Pixel).
+   - **iPhone**: shows "No Internet Connection" under the network. That's normal, and it stays connected.
 
 3. **Access Web Console**:
    - Open `http://192.168.4.1` or `http://floaty.local` in a browser

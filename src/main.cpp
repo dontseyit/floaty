@@ -21,6 +21,7 @@
 #include <Arduino.h>
 #include <ESP32Servo.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -65,6 +66,13 @@ static const char* HOSTNAME = "floaty";
 
 static const int  AP_CHANNEL     = 1;   // 1, 6 or 11 - the non-overlapping ones
 static const int  AP_MAX_CLIENTS = 4;
+
+// The AP deauths a phone it hasn't heard a frame from in this long. The IDF
+// default is 300 s, and a phone with its screen off can easily stay silent
+// that long, so it got kicked. An hour keeps it joined like on a home router.
+// Cost: a phone that vanishes without saying goodbye holds one of the 4 slots
+// until this runs out (a phone coming back with the same MAC just rejoins).
+static const uint16_t AP_IDLE_KICK_S = 3600;
 
 // The C3 Super Mini's onboard antenna is poorly matched and sits on an
 // undersized ground plane. At full power (19.5 dBm) the supply droop distorts
@@ -500,6 +508,15 @@ static void startWifi() {
   // Don't write credentials to NVS on every boot - they are compiled in, and
   // the flash writes are a needless failure point.
   WiFi.persistent(false);
+
+  // Why a phone dropped is the one thing a client count can't tell you:
+  // ASSOC/AUTH_EXPIRE = idle kick, ASSOC_LEAVE = the phone chose to leave.
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    uint16_t r = info.wifi_ap_stadisconnected.reason;
+    Serial.printf("[wifi] client left, reason %u (%s)\n", r,
+                  WiFi.disconnectReasonName((wifi_err_reason_t)r));
+  }, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
+
   WiFi.mode(WIFI_AP);
 
   // Fix the subnet before bringing the AP up, so the URL never moves.
@@ -516,6 +533,7 @@ static void startWifi() {
   // powered, so there is nothing to gain from it.
   WiFi.setSleep(false);
   WiFi.setTxPower(AP_TX_POWER);
+  esp_wifi_set_inactive_time(WIFI_IF_AP, AP_IDLE_KICK_S);
 
   printWifiStatus();
 
@@ -603,6 +621,12 @@ void setup() {
 
   Serial.println();
   Serial.println(F("ESP32-C3 Super Mini + HW-566 - FLOATY flap servos boot"));
+
+  // A reboot takes the AP down and drops every phone, which looks exactly like
+  // flaky WiFi. Servo current sagging the 5V supply is the usual culprit.
+  if (esp_reset_reason() == ESP_RST_BROWNOUT) {
+    Serial.println(F("!! last reset was a BROWNOUT: servos sagged the 5V supply"));
+  }
 
   loadSettings();
 

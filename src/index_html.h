@@ -306,15 +306,26 @@ async function pump() {
   const [key, path] = pending.entries().next().value;
   pending.delete(key);
   inflight = true;
+  let wait = 0;
+  // Without a timeout, a request lost in a WiFi blip hangs for minutes on TCP
+  // retries: the dot stays green and every later command queues behind it.
+  // AbortController rather than AbortSignal.timeout() so iOS 15 still works.
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 3000);
   try {
-    const r = await fetch(path);
+    const r = await fetch(path, { signal: ac.signal });
     if (r.ok) applyState(await r.json());
     setLink(r.ok);
   } catch {
     setLink(false);
+    // A lost tap (say, stop) must not vanish. Every endpoint sets an absolute
+    // value, so resending is safe, unless something newer for it was queued.
+    if (!pending.has(key)) pending.set(key, path);
+    wait = 500;
   } finally {
+    clearTimeout(timer);
     inflight = false;
-    pump();
+    setTimeout(pump, wait);
   }
 }
 
