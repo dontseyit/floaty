@@ -80,6 +80,14 @@ static void test_stopped_positioning_and_trim() {
   assert(c.mode == M_STOP && c.heldL == 90 && c.heldR == 90 && c.s.trim[1] == 4);
   c.command("pose 0", 0, 0); assert(c.heldL == 0 && c.heldR == 0);
 }
+static void test_stopped_ref_moves_only_that_wing() {   // final review #4
+  Controller c = fresh();
+  c.command("pose 0", 0, 0);
+  c.command("set refL 40", 0, 0);
+  assert(c.heldL == 40 && c.heldR == 0);
+  c.command("set refR 120", 0, 0);
+  assert(c.heldL == 40 && c.heldR == 120);
+}
 static void test_drive_motions() {
   Controller c = fresh();
   c.command("drive left", 7, 0);
@@ -130,7 +138,8 @@ int main() {
   test_origin_check();
   test_defaults(); test_set_clamps(); test_bad_input_moves_nothing(); test_owner_autostop();
   test_owner_heartbeat_keeps_alive(); test_disconnect(); test_watcher_can_stop();
-  test_serial_never_autostops(); test_stopped_positioning_and_trim(); test_drive_motions();
+  test_serial_never_autostops(); test_stopped_positioning_and_trim();
+  test_stopped_ref_moves_only_that_wing(); test_drive_motions();
   test_detach_and_autoattach(); test_corrupt_settings_clamped(); test_state_json();
   puts("control_check OK");
 }

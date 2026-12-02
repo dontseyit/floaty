@@ -189,9 +189,9 @@ struct Controller {
     if (n == 3 && !strcmp(a, "set") && parseLong(c, v)) {
       if (!applySet(s, b, v)) return E_BAD;
       uint16_t fx = E_SAVE | E_CHANGED;
-      bool refKey = !strcmp(b, "refL") || !strcmp(b, "refR");
-      if (refKey && mode == M_STOP) {   // while stopped, the slider positions the wing
-        heldL = s.refL; heldR = s.refR;
+      if (mode == M_STOP && (!strcmp(b, "refL") || !strcmp(b, "refR"))) {
+        // While stopped, the slider positions that wing (and only that one).
+        if (b[3] == 'L') heldL = s.refL; else heldR = s.refR;
         fx |= wake();
       }
       if (!strcmp(b, "trim1") || !strcmp(b, "trim2")) {   // trim is set against Down
