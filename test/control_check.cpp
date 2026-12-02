@@ -115,13 +115,16 @@ static void test_state_json() {
   FILE* f = fopen(".pio/state.json", "w"); fputs(buf, f); fclose(f);   // JSON-validated by the run step
 }
 static void test_origin_check() {                       // cross-site WebSocket hijacking
-  assert(originAllowed("http://192.168.4.1", "192.168.4.1"));
-  assert(originAllowed("http://floaty.local", "floaty.local"));
-  assert(originAllowed("", "192.168.4.1"));             // non-browser client: no Origin header
-  assert(!originAllowed("https://evil.example", "192.168.4.1"));
-  assert(!originAllowed("http://192.168.4.1.evil.example", "192.168.4.1"));
-  assert(!originAllowed("http://floaty.local", "192.168.4.1"));
-  assert(!originAllowed("http://192.168.4.1", ""));       // no Host header: nothing to match
+  const char* ip = "192.168.4.1"; const char* name = "floaty";
+  assert(originAllowed("http://192.168.4.1", ip, name));
+  assert(originAllowed("http://floaty.local", ip, name));
+  assert(originAllowed("http://192.168.4.1:80", ip, name));
+  assert(originAllowed("", ip, name));                  // non-browser client: no Origin header
+  assert(!originAllowed("https://evil.example", ip, name));
+  assert(!originAllowed("http://evil.example", ip, name)); // DNS rebinding: its Host header would match it
+  assert(!originAllowed("http://192.168.4.1.evil.example", ip, name));
+  assert(!originAllowed("http://floaty.local.evil.example", ip, name));
+  assert(!originAllowed("http://192.168.4.10", ip, name));
 }
 int main() {
   test_origin_check();

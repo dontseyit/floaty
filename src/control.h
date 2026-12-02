@@ -239,14 +239,25 @@ struct Controller {
   }
 };
 
+// origin == "http://" + host + suffix, optionally followed by ":80".
+inline bool originIs(const char* origin, const char* host, const char* suffix) {
+  if (strncmp(origin, "http://", 7)) return false;
+  const char* p = origin + 7;
+  size_t n = strlen(host), m = strlen(suffix);
+  if (strncmp(p, host, n) || strncmp(p + n, suffix, m)) return false;
+  p += n + m;
+  return !*p || !strcmp(p, ":80");
+}
+
 // WebSocket handshake check against cross-site hijacking: a browser always
 // sends Origin, so a page loaded from anywhere but the board itself (say a tab
-// left open from the internet) can't drive the robot. No Origin at all means a
-// non-browser client, which could reach the board directly anyway.
-inline bool originAllowed(const char* origin, const char* host) {
+// left open from the internet) can't drive the robot. The board's own names
+// are fixed, not taken from the Host header, so DNS rebinding can't pass
+// either. No Origin at all means a non-browser client on the board's own
+// network, which could reach it directly anyway.
+inline bool originAllowed(const char* origin, const char* ip, const char* hostname) {
   if (!origin || !*origin) return true;
-  if (!host || !*host) return false;
-  return !strncmp(origin, "http://", 7) && !strcmp(origin + 7, host);
+  return originIs(origin, ip, "") || originIs(origin, hostname, ".local");
 }
 
 // The page builds itself from this; see the plan's Task 2 for the shape.

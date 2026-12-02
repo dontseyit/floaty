@@ -338,7 +338,7 @@ static void startServer() {
   ws.onEvent(onWsEvent);
   ws.handleHandshake([](AsyncWebServerRequest* r) {
     const char* origin = r->hasHeader("Origin") ? r->header("Origin").c_str() : "";
-    return control::originAllowed(origin, r->host().c_str());
+    return control::originAllowed(origin, AP_IP.toString().c_str(), HOSTNAME);
   });
   server.addHandler(&ws);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
