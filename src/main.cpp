@@ -336,6 +336,10 @@ static void startWifi() {
 
 static void startServer() {
   ws.onEvent(onWsEvent);
+  ws.handleHandshake([](AsyncWebServerRequest* r) {
+    const char* origin = r->hasHeader("Origin") ? r->header("Origin").c_str() : "";
+    return control::originAllowed(origin, r->host().c_str());
+  });
   server.addHandler(&ws);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
     r->send(200, "text/html", (const uint8_t*)INDEX_HTML, strlen(INDEX_HTML));

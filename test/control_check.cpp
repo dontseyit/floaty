@@ -114,7 +114,17 @@ static void test_state_json() {
   assert(strstr(buf, "\"wl\":15") && strstr(buf, "\"wr\":165"));
   FILE* f = fopen(".pio/state.json", "w"); fputs(buf, f); fclose(f);   // JSON-validated by the run step
 }
+static void test_origin_check() {                       // cross-site WebSocket hijacking
+  assert(originAllowed("http://192.168.4.1", "192.168.4.1"));
+  assert(originAllowed("http://floaty.local", "floaty.local"));
+  assert(originAllowed("", "192.168.4.1"));             // non-browser client: no Origin header
+  assert(!originAllowed("https://evil.example", "192.168.4.1"));
+  assert(!originAllowed("http://192.168.4.1.evil.example", "192.168.4.1"));
+  assert(!originAllowed("http://floaty.local", "192.168.4.1"));
+  assert(!originAllowed("http://192.168.4.1", ""));       // no Host header: nothing to match
+}
 int main() {
+  test_origin_check();
   test_defaults(); test_set_clamps(); test_bad_input_moves_nothing(); test_owner_autostop();
   test_owner_heartbeat_keeps_alive(); test_disconnect(); test_watcher_can_stop();
   test_serial_never_autostops(); test_stopped_positioning_and_trim(); test_drive_motions();

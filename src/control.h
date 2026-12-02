@@ -239,6 +239,16 @@ struct Controller {
   }
 };
 
+// WebSocket handshake check against cross-site hijacking: a browser always
+// sends Origin, so a page loaded from anywhere but the board itself (say a tab
+// left open from the internet) can't drive the robot. No Origin at all means a
+// non-browser client, which could reach the board directly anyway.
+inline bool originAllowed(const char* origin, const char* host) {
+  if (!origin || !*origin) return true;
+  if (!host || !*host) return false;
+  return !strncmp(origin, "http://", 7) && !strcmp(origin + 7, host);
+}
+
 // The page builds itself from this; see the plan's Task 2 for the shape.
 inline size_t stateJson(char* out, size_t n, const Controller& c, motion::Wings w) {
   const Settings& s = c.s;
