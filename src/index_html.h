@@ -253,11 +253,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
 // One hold at a time. Pressing another button switches to it; releasing the
 // active one (or cancel: page hidden, link dropped, tab switched) stops.
+// Losing focus only ends a keyboard hold: a finger on the pad keeps driving
+// while another finger touches the speed slider.
 function makeHold(send) {
-  let active = null;
+  let active = null, viaKey = false;
   return {
-    press(id) { active = id; send('drive ' + id); },
+    press(id, key = false) { active = id; viaKey = key; send('drive ' + id); },
     release(id) { if (active === id) { active = null; send('x'); } },
+    blur(id) { if (viaKey) this.release(id); },
     cancel() { if (active !== null) { active = null; send('x'); } },
     get active() { return active; },
   };
@@ -390,10 +393,11 @@ for (const b of $$('[data-hold]')) {
     hold.press(id);
     showHeld();
   });
-  for (const t of ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture', 'blur']) b.addEventListener(t, up);
+  for (const t of ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture']) b.addEventListener(t, up);
+  b.addEventListener('blur', () => { hold.blur(id); showHeld(); });
   b.addEventListener('contextmenu', (e) => e.preventDefault());
   b.addEventListener('keydown', (e) => {
-    if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); hold.press(id); showHeld(); }
+    if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); hold.press(id, true); showHeld(); }
   });
   b.addEventListener('keyup', (e) => { if (e.key === ' ' || e.key === 'Enter') up(); });
 }

@@ -15,6 +15,13 @@ h.press('up'); h.cancel(); h.release('up'); h.cancel();                // hold: 
 assert.deepEqual(sent, ['drive up', 'x']);
 assert.equal(h.active, null);                                           // nothing left to resume
 
+sent.length = 0;                                                        // final review #5
+h.press('fwd'); h.blur('fwd');               // finger hold: focus moving to another control must not stop it
+assert.deepEqual(sent, ['drive fwd']);
+h.release('fwd'); sent.length = 0;
+h.press('back', true); h.blur('back');       // keyboard hold: losing focus releases it
+assert.deepEqual(sent, ['drive back', 'x']);
+
 assert.equal(speedToCycle(50), 2000); assert.equal(speedToCycle(333), 300);
 assert.equal(speedToCycle(1), 6000);  assert.equal(cycleToSpeed(2000), 50);
 assert.equal(tooFast(30, 30, 2000), false); assert.equal(tooFast(30, 20, 300), true);
