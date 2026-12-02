@@ -239,6 +239,38 @@ struct Controller {
   }
 };
 
+struct ServoAngles { float a[2]; };   // index 0 = Servo 1
+
+// Wing -> servo mapping that never jumps. Direction, Trim and "Left wing is"
+// apply after the motion glide, so changing one would move a servo at full
+// speed (flipping Direction at Back is a 180 deg swing). Instead the jump
+// becomes an offset that glides away at the reference rate.
+struct ServoMap {
+  float off[2] = {0, 0}, last[2] = {0, 0};
+  bool started = false;
+  uint8_t left = 0, rev[2] = {0, 0};
+  int8_t trim[2] = {0, 0};
+
+  ServoAngles step(motion::Wings w, const Settings& s, uint32_t dtMs) {
+    if (dtMs > motion::MAX_DT_MS) dtMs = motion::TICK_MS;
+    float maxStep = motion::REF_RATE_DPS * dtMs / 1000.0f;
+    bool changed = started && (s.left != left || s.rev[0] != rev[0] || s.rev[1] != rev[1] ||
+                               s.trim[0] != trim[0] || s.trim[1] != trim[1]);
+    ServoAngles out;
+    for (int i = 0; i < 2; i++) {
+      float m = motion::wingToServo(i == s.left - 1 ? w.l : w.r, s.rev[i], s.trim[i]);
+      if (changed) off[i] = last[i] - m;
+      off[i] = motion::slew(off[i], 0, maxStep);
+      out.a[i] = last[i] = motion::clampf(m + off[i], 0, 180);
+      rev[i] = s.rev[i];
+      trim[i] = s.trim[i];
+    }
+    left = s.left;
+    started = true;
+    return out;
+  }
+};
+
 // origin == "http://" + host + suffix, optionally followed by ":80".
 inline bool originIs(const char* origin, const char* host, const char* suffix) {
   if (strncmp(origin, "http://", 7)) return false;

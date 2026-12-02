@@ -81,7 +81,9 @@ static const IPAddress AP_SUBNET (255, 255, 255, 0);
 // ---------------------------------------------------------------- state
 Servo servos[2];
 control::Controller ctl;
+control::ServoMap servoMap;            // wing -> servo, gliding over Direction/Trim changes
 motion::Wings lastWings{90, 90};
+control::ServoAngles lastServo{{90, 90}};
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws");
 Preferences prefs;
@@ -107,11 +109,9 @@ static int pulseFor(float servoAngle) {
 
 // Writes in microseconds rather than whole degrees, so slow strokes glide
 // instead of stepping one degree at a time.
-static void writeServos(motion::Wings w) {
+static void writeServos() {
   if (!ctl.attached) return;
-  int l = ctl.s.left - 1, r = 1 - l;   // which servo plays which wing
-  servos[l].writeMicroseconds(pulseFor(motion::wingToServo(w.l, ctl.s.rev[l], ctl.s.trim[l])));
-  servos[r].writeMicroseconds(pulseFor(motion::wingToServo(w.r, ctl.s.rev[r], ctl.s.trim[r])));
+  for (int i = 0; i < 2; i++) servos[i].writeMicroseconds(pulseFor(lastServo.a[i]));
 }
 
 static void attachServos() {
@@ -135,7 +135,8 @@ static void runMotion() {
   if (dt < motion::TICK_MS) return;
   lastMs = now;
   lastWings = ctl.eng.step(dt, ctl.s.cycleMs);   // a long stall counts as one tick
-  writeServos(lastWings);
+  lastServo = servoMap.step(lastWings, ctl.s, dt);
+  writeServos();
 }
 
 // ---------------------------------------------------------------- settings
@@ -215,7 +216,7 @@ static void broadcastState() {
 // Carries out what a command asked for. client 0 is the serial console.
 static void apply(uint16_t fx, uint32_t client, const char* line) {
   using namespace control;
-  if (fx & E_ATTACH) { attachServos(); writeServos(lastWings); }
+  if (fx & E_ATTACH) { attachServos(); writeServos(); }
   if (fx & E_DETACH) detachServos();
   if (fx & E_SAVE)   { settingsDirty = true; dirtySinceMs = millis(); }
   if (fx & E_CHANGED) stateDirty = true;
@@ -393,7 +394,8 @@ void setup() {
   // attached, a mechanism that starts flapping at power-on is a hazard.
   attachServos();
   lastWings = ctl.eng.step(0, ctl.s.cycleMs);
-  writeServos(lastWings);
+  lastServo = servoMap.step(lastWings, ctl.s, 0);
+  writeServos();
 
   printHelp();
   printState();

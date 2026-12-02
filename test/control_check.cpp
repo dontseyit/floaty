@@ -88,6 +88,27 @@ static void test_stopped_ref_moves_only_that_wing() {   // final review #4
   c.command("set refR 120", 0, 0);
   assert(c.heldL == 40 && c.heldR == 120);
 }
+static void test_mapping_change_glides() {              // final review #1
+  Controller c = fresh();
+  ServoMap map;
+  ServoAngles prev{};
+  auto run = [&](int ticks, float bound) {   // bound 0 = just settle
+    for (int i = 0; i < ticks; i++) {
+      ServoAngles a = map.step(c.eng.step(10, c.s.cycleMs), c.s, 10);
+      if (bound > 0) for (int k = 0; k < 2; k++) assert(fabsf(a.a[k] - prev.a[k]) < bound);
+      prev = a;
+    }
+  };
+  c.command("pose 0", 0, 0);       run(100, 0);   // settle at Back
+  assert(fabsf(prev.a[0]) < 0.01f && fabsf(prev.a[1] - 180) < 0.01f);   // servo 2 reversed
+  c.command("set rev2 0", 0, 0);   run(100, 5);   // the calibration flip: no 180 deg jump
+  assert(fabsf(prev.a[1]) < 0.01f);
+  c.command("set refL 30", 0, 0);  run(100, 5);   // wings apart: left 30, right 0
+  c.command("set left 2", 0, 0);   run(100, 5);   // swap which servo plays which wing
+  assert(fabsf(prev.a[1] - 30) < 0.01f && fabsf(prev.a[0]) < 0.01f);
+  c.command("set trim1 20", 0, 0); run(100, 7);   // trim also glides both wings to Down
+  assert(fabsf(prev.a[0] - 110) < 0.01f);
+}
 static void test_drive_motions() {
   Controller c = fresh();
   c.command("drive left", 7, 0);
@@ -139,7 +160,7 @@ int main() {
   test_defaults(); test_set_clamps(); test_bad_input_moves_nothing(); test_owner_autostop();
   test_owner_heartbeat_keeps_alive(); test_disconnect(); test_watcher_can_stop();
   test_serial_never_autostops(); test_stopped_positioning_and_trim();
-  test_stopped_ref_moves_only_that_wing(); test_drive_motions();
+  test_stopped_ref_moves_only_that_wing(); test_mapping_change_glides(); test_drive_motions();
   test_detach_and_autoattach(); test_corrupt_settings_clamped(); test_state_json();
   puts("control_check OK");
 }
