@@ -1,6 +1,6 @@
 /*
- * FLOATY flap servos - ESP32-C3 Super Mini + HW-566 expansion board
- * 2x GH-S37D micro servos
+ * FLOATY flap console - ESP32-C3 Super Mini + HW-566 expansion board
+ * 2x GH-S37D micro servos, one per wing
  *
  * Wiring (HW-566 3-pin servo headers: S / V / G)
  *   Servo 1 signal -> GPIO4
@@ -8,30 +8,30 @@
  *   V  -> 5V rail on the HW-566 (NOT the C3's 3V3 pin)
  *   G  -> GND, shared with the ESP32-C3
  *
- * Two control surfaces, both live at once:
- *   - Serial monitor @115200, type "h" for the command list
- *   - Web console: join the board's own WiFi "FLOATY-SERVO"
- *     (pass "servotest123"), open http://192.168.4.1 or http://floaty.local
+ * Control:
+ *   - Phone: join the board's own WiFi "FLOATY-SERVO" (pass "servotest123"),
+ *     open http://192.168.4.1 or http://floaty.local - Drive, Manual and Setup
+ *     tabs, talking to the board over a WebSocket at /ws.
+ *   - Serial monitor @115200 takes the same text commands; "h" lists them.
  *
- * Each servo has its own sweep range (from -> to). Sweep drives both on one
- * shared phase, so they hit their ends at the same instant however wide each
- * range is. Ranges and stroke time are saved to flash and survive a reboot.
+ * The decisions live in two host-tested headers: motion.h (flap shape, glide,
+ * wing -> servo mapping) and control.h (settings, commands, stop/manual/drive,
+ * auto-stop when the phone goes quiet). This file is the Arduino glue.
  */
 
 #include <Arduino.h>
 #include <ESP32Servo.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
-#include <WebServer.h>
+#include <ESPAsyncWebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
-#include <math.h>
+#include "control.h"
 #include "index_html.h"
 
 
 // ---------------------------------------------------------------- config
-static const int SERVO1_PIN = 4;
-static const int SERVO2_PIN = 5;
+static const int SERVO_PINS[2] = {4, 5};   // index 0 = Servo 1
 
 // Onboard LED on the Super Mini. Active LOW. Blinks as a heartbeat so you can
 // tell the firmware is running even when the serial monitor shows nothing.
@@ -43,20 +43,14 @@ static const int PULSE_MIN_US = 500;
 static const int PULSE_MAX_US = 2500;
 static const int SERVO_HZ     = 50;
 
-static const int ANGLE_MIN = 0;
-static const int ANGLE_MAX = 180;
-
-// Sweep timing. Stroke = one pass from -> to; a full flap is two strokes.
-// If the stroke is shorter than the servo can physically travel its range,
-// it turns back before reaching the ends - the flap just gets shallower.
-static const int STROKE_MS_MIN     = 150;
-static const int STROKE_MS_MAX     = 3000;
-static const int STROKE_MS_DEFAULT = 1000;
-static const unsigned long SWEEP_TICK_MS = 10;   // servo frame is 20 ms; stay ahead of it
-
-// Ranges are written to flash this long after the last change, so dragging a
+// Settings are written to flash this long after the last change, so dragging a
 // slider costs one write instead of hundreds.
 static const unsigned long SAVE_DELAY_MS = 1500;
+
+// State goes to the page at most every 50 ms on a change, every 200 ms while
+// the wings move, and every second when idle. The page treats 2.5 s of silence
+// as a dead link, so the idle keepalive matters.
+static const unsigned long STATE_MIN_MS = 50, STATE_MOVING_MS = 200, STATE_IDLE_MS = 1000;
 
 // WiFi: access-point only. The board makes its own network, so there is no
 // router to depend on and no credentials to keep in sync.
@@ -85,408 +79,205 @@ static const IPAddress AP_GATEWAY(192, 168, 4, 1);
 static const IPAddress AP_SUBNET (255, 255, 255, 0);
 
 // ---------------------------------------------------------------- state
-Servo servo1;
-Servo servo2;
-WebServer server(80);
+Servo servos[2];
+control::Controller ctl;
+motion::Wings lastWings{90, 90};
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 Preferences prefs;
 
-bool attached = false;
-
-int angle1 = 90;
-int angle2 = 90;
-
-// from > to is allowed and simply reverses the direction of travel. Servo 2
-// defaults to mirrored because wing servos on opposite sides of a body face
-// opposite ways, so the same flap needs opposite rotation.
-struct Range { int from; int to; };
-Range range1 = {   0, 180 };
-Range range2 = { 180,   0 };
-
-int strokeMs = STROKE_MS_DEFAULT;
-
-enum Mode { MODE_IDLE, MODE_SWEEP, MODE_CENTER, MODE_ENDPOINTS };
-Mode mode = MODE_IDLE;
-
-// sweep state
-float sweepPhase = 0.0f;          // 0..1 over one full flap: from -> to -> from
-unsigned long lastSweepMs = 0;
-
-// endpoints state
-bool endpointAtTo = false;
-unsigned long lastEndpointMs = 0;
+// WebSocket callbacks run in the AsyncTCP task, not in loop(). They only drop
+// what they received into this queue; loop() is the one place that touches
+// ctl and the servos, so there is nothing to lock.
+enum : uint8_t { K_MSG, K_CONNECT, K_DISCONNECT };
+struct InMsg { uint32_t client; uint8_t kind; char text[control::MAX_LINE]; };
+QueueHandle_t inbox;
 
 bool settingsDirty = false;
 unsigned long dirtySinceMs = 0;
+bool stateDirty = false;
 
-// ---------------------------------------------------------------- helpers
-static void printWifiStatus();   // defined in the web section below
+// ---------------------------------------------------------------- servos
+static void printWifiStatus();   // defined in the wifi section below
 
-static int clampAngle(int a) {
-  if (a < ANGLE_MIN) return ANGLE_MIN;
-  if (a > ANGLE_MAX) return ANGLE_MAX;
-  return a;
-}
-
-static int clampStroke(int ms) {
-  if (ms < STROKE_MS_MIN) return STROKE_MS_MIN;
-  if (ms > STROKE_MS_MAX) return STROKE_MS_MAX;
-  return ms;
+static int pulseFor(float servoAngle) {
+  float span = (PULSE_MAX_US - PULSE_MIN_US) / 180.0f;
+  return PULSE_MIN_US + (int)lroundf(servoAngle * span);
 }
 
 // Writes in microseconds rather than whole degrees, so slow strokes glide
 // instead of stepping one degree at a time.
-static void setServo(Servo& s, int& angleOut, float a) {
-  if (a < ANGLE_MIN) a = ANGLE_MIN;
-  if (a > ANGLE_MAX) a = ANGLE_MAX;
-  angleOut = (int)lroundf(a);
-  float span = (float)(PULSE_MAX_US - PULSE_MIN_US) / (ANGLE_MAX - ANGLE_MIN);
-  s.writeMicroseconds(PULSE_MIN_US + (int)lroundf((a - ANGLE_MIN) * span));
+static void writeServos(motion::Wings w) {
+  if (!ctl.attached) return;
+  int l = ctl.s.left - 1, r = 1 - l;   // which servo plays which wing
+  servos[l].writeMicroseconds(pulseFor(motion::wingToServo(w.l, ctl.s.rev[l], ctl.s.trim[l])));
+  servos[r].writeMicroseconds(pulseFor(motion::wingToServo(w.r, ctl.s.rev[r], ctl.s.trim[r])));
 }
 
-static void write1(float a) { setServo(servo1, angle1, a); }
-static void write2(float a) { setServo(servo2, angle2, a); }
-
-static void writeServo(int i, float a) {
-  if (i == 1) write1(a); else write2(a);
+static void attachServos() {
+  for (int i = 0; i < 2; i++) {
+    servos[i].setPeriodHertz(SERVO_HZ);
+    servos[i].attach(SERVO_PINS[i], PULSE_MIN_US, PULSE_MAX_US);
+  }
+  Serial.println(F("servos attached"));
 }
 
-static void writeBoth(float a) {
-  write1(a);
-  write2(a);
+static void detachServos() {
+  for (Servo& s : servos) s.detach();
+  Serial.println(F("servos detached (limp)"));
 }
 
-static Range& rangeFor(int i) {
-  return i == 1 ? range1 : range2;
+// Called every pass of loop(); advances the flap on a fixed tick.
+static void runMotion() {
+  static unsigned long lastMs = 0;
+  unsigned long now = millis();
+  unsigned long dt = now - lastMs;
+  if (dt < motion::TICK_MS) return;
+  lastMs = now;
+  lastWings = ctl.eng.step(dt, ctl.s.cycleMs);   // a long stall counts as one tick
+  writeServos(lastWings);
 }
 
-// The middle of a range is the one pose guaranteed to be inside what the
-// linkage was calibrated for, so it's the safe place to park.
-static void parkAtMid() {
-  write1((range1.from + range1.to) / 2.0f);
-  write2((range2.from + range2.to) / 2.0f);
-}
-
-static void markDirty() {
-  settingsDirty = true;
-  dirtySinceMs = millis();
-}
-
-static void loadSettings() {
-  // Opened read-write so the namespace is created on first boot; a read-only
-  // open of a missing namespace logs an error.
-  prefs.begin("floaty", false);
-  range1.from = clampAngle(prefs.getInt("r1f", range1.from));
-  range1.to   = clampAngle(prefs.getInt("r1t", range1.to));
-  range2.from = clampAngle(prefs.getInt("r2f", range2.from));
-  range2.to   = clampAngle(prefs.getInt("r2t", range2.to));
-  strokeMs    = clampStroke(prefs.getInt("stroke", strokeMs));
+// ---------------------------------------------------------------- settings
+static control::Settings loadSettings() {
+  control::Settings s;
+  prefs.begin("floaty", false);   // read-write so the namespace exists on first boot
+  bool ok = prefs.isKey("cfg") && prefs.getBytes("cfg", &s, sizeof s) == sizeof s &&
+            s.version == control::SETTINGS_VERSION;
   prefs.end();
+  if (!ok) {
+    Serial.println(F("settings: none saved for this firmware, using defaults"));
+    return control::defaultSettings();
+  }
+  control::clampSettings(s);   // flash is outside our control: never trust it
+  return s;
 }
 
 static void saveSettingsIfDue() {
   if (!settingsDirty || millis() - dirtySinceMs < SAVE_DELAY_MS) return;
   settingsDirty = false;
   prefs.begin("floaty", false);
-  prefs.putInt("r1f", range1.from);
-  prefs.putInt("r1t", range1.to);
-  prefs.putInt("r2f", range2.from);
-  prefs.putInt("r2t", range2.to);
-  prefs.putInt("stroke", strokeMs);
+  prefs.putBytes("cfg", &ctl.s, sizeof ctl.s);
   prefs.end();
   Serial.println(F("settings saved"));
 }
 
+// ---------------------------------------------------------------- console
 static void printHelp() {
   Serial.println();
-  Serial.println(F("=== FLOATY flap servos ==="));
-  Serial.println(F("  s            sweep both through their ranges, in sync"));
-  Serial.println(F("  e            step both between range ends, 1 s each"));
-  Serial.println(F("  x            stop motion, hold current position"));
-  Serial.println(F("  c            center both (90 deg)"));
-  Serial.println(F("  d            detach both (servos go limp, no PWM)"));
-  Serial.println(F("  a            re-attach both, park at range middle"));
-  Serial.println(F("  1<ang>       set servo 1 angle, e.g. 145"));
-  Serial.println(F("  2<ang>       set servo 2 angle, e.g. 20"));
-  Serial.println(F("  b<ang>       set both,          e.g. b90"));
-  Serial.println(F("  r<i> <f> <t> set sweep range,   e.g. r1 30 150"));
-  Serial.println(F("               (from > to reverses direction)"));
-  Serial.println(F("  +/-          shorter / longer stroke (50 ms)"));
-  Serial.println(F("  p            print current state"));
-  Serial.println(F("  w            print wifi / access point status"));
-  Serial.println(F("  h            this help"));
+  Serial.println(F("=== FLOATY flap console ==="));
+  Serial.println(F("  wing angles: 0 = facing back, 90 = down, 180 = forward"));
+  Serial.println(F("  x              stop (wings glide to rest)"));
+  Serial.println(F("  run            start Manual flapping"));
+  Serial.println(F("  drive <m>      fwd | back | up | left | right"));
+  Serial.println(F("                 (no auto-stop from serial: x to stop)"));
+  Serial.println(F("  pose <deg>     both wings to one angle, e.g. pose 90"));
+  Serial.println(F("  set <key> <v>  Manual: refL refR ampL ampR split opp cycle"));
+  Serial.println(F("                 Setup:  left rev1 rev2 trim1 trim2"));
+  Serial.println(F("                 Motion: fwd|back|up|turn . ref|amp|split|opp"));
+  Serial.println(F("                 e.g. set refL 60   set turn.split 30"));
+  Serial.println(F("  a / d          attach / detach (servos go limp)"));
+  Serial.println(F("  p              print state"));
+  Serial.println(F("  w              print wifi / access point status"));
+  Serial.println(F("  h              this help"));
   Serial.println();
-}
-
-static const char* modeName(Mode m) {
-  switch (m) {
-    case MODE_SWEEP:     return "sweep";
-    case MODE_CENTER:    return "center";
-    case MODE_ENDPOINTS: return "endpoints";
-    case MODE_IDLE:
-    default:             return "idle";
-  }
 }
 
 static void printState() {
-  Serial.printf("servo1: GPIO%d  %3d deg (%d us)  range %d -> %d\n",
-                SERVO1_PIN, angle1, servo1.readMicroseconds(),
-                range1.from, range1.to);
-  Serial.printf("servo2: GPIO%d  %3d deg (%d us)  range %d -> %d\n",
-                SERVO2_PIN, angle2, servo2.readMicroseconds(),
-                range2.from, range2.to);
-  Serial.printf("mode: %s   stroke: %d ms (%.2f flaps/s)\n",
-                modeName(mode), strokeMs, 1000.0f / (2.0f * strokeMs));
+  Serial.printf("mode: %s %s  owner: %lu  %s\n", control::MODE_NAMES[ctl.mode],
+                control::DRIVE_NAMES[ctl.drive], (unsigned long)ctl.owner,
+                ctl.attached ? "attached" : "DETACHED");
+  Serial.printf("wings: left %.0f deg (servo %d), right %.0f deg (servo %d)\n",
+                lastWings.l, ctl.s.left, lastWings.r, 3 - ctl.s.left);
+  Serial.printf("servo1: %d us  servo2: %d us  cycle: %d ms\n",
+                servos[0].readMicroseconds(), servos[1].readMicroseconds(), ctl.s.cycleMs);
 }
 
-static void attachServos() {
-  servo1.setPeriodHertz(SERVO_HZ);
-  servo2.setPeriodHertz(SERVO_HZ);
-  servo1.attach(SERVO1_PIN, PULSE_MIN_US, PULSE_MAX_US);
-  servo2.attach(SERVO2_PIN, PULSE_MIN_US, PULSE_MAX_US);
-  attached = true;
-  Serial.println(F("servos attached"));
+static void sendState(uint32_t client) {
+  char buf[768];
+  size_t n = control::stateJson(buf, sizeof buf, ctl, lastWings);
+  if (!n) return;
+  if (client) ws.text(client, buf, n);
+  else ws.textAll(buf, n);
 }
 
-static void detachServos() {
-  servo1.detach();
-  servo2.detach();
-  attached = false;
-  Serial.println(F("servos detached (limp)"));
+static void broadcastState() {
+  static unsigned long lastMs = 0;
+  unsigned long since = millis() - lastMs;
+  bool due = (stateDirty && since >= STATE_MIN_MS) ||
+             since >= (ctl.eng.settled() ? STATE_IDLE_MS : STATE_MOVING_MS);
+  if (!due) return;
+  lastMs = millis();
+  stateDirty = false;
+  sendState(0);
 }
 
-static void startSweep() {
-  // Re-selecting sweep while already sweeping must not restart the phase,
-  // or every tap of the button would jerk the wings back to "from".
-  if (mode != MODE_SWEEP) {
-    sweepPhase = 0.0f;
-    lastSweepMs = millis();
-  }
-  mode = MODE_SWEEP;
-}
-
-static void startEndpoints() {
-  mode = MODE_ENDPOINTS;
-  endpointAtTo = true;   // first tick flips this, so motion starts at "from"
-  lastEndpointMs = 0;
-}
-
-static void setRange(int i, int from, int to) {
-  Range& r = rangeFor(i);
-  r.from = clampAngle(from);
-  r.to   = clampAngle(to);
-  markDirty();
-}
-
-static void setStroke(int ms) {
-  strokeMs = clampStroke(ms);
-  markDirty();
-}
-
-// ---------------------------------------------------------------- commands
-static void handleCommand(const String& raw) {
-  String cmd = raw;
-  cmd.trim();
-  if (cmd.length() == 0) return;
-
-  char c = cmd.charAt(0);
-  String arg = cmd.substring(1);
-  arg.trim();
-
-  switch (c) {
-    case 's':
-      startSweep();
-      Serial.println(F("mode: sweep"));
-      break;
-
-    case 'c':
-      mode = MODE_CENTER;
-      writeBoth(90);
-      Serial.println(F("mode: center (90 deg)"));
-      break;
-
-    case 'e':
-      startEndpoints();
-      Serial.println(F("mode: endpoints (range from <-> to)"));
-      break;
-
-    case 'x':
-      mode = MODE_IDLE;
-      Serial.println(F("mode: idle (holding)"));
-      break;
-
-    case 'd':
-      mode = MODE_IDLE;
-      detachServos();
-      break;
-
-    case 'a':
-      attachServos();
-      parkAtMid();
-      break;
-
-    case '1':
-      mode = MODE_IDLE;
-      write1(arg.toInt());
-      Serial.printf("servo1 -> %d deg\n", angle1);
-      break;
-
-    case '2':
-      mode = MODE_IDLE;
-      write2(arg.toInt());
-      Serial.printf("servo2 -> %d deg\n", angle2);
-      break;
-
-    case 'b':
-      mode = MODE_IDLE;
-      writeBoth(arg.toInt());
-      Serial.printf("both -> %d deg\n", angle1);
-      break;
-
-    case 'r': {
-      int i, from, to;
-      if (sscanf(arg.c_str(), "%d %d %d", &i, &from, &to) == 3 && (i == 1 || i == 2)) {
-        setRange(i, from, to);
-        Range& r = rangeFor(i);
-        Serial.printf("servo%d range -> %d -> %d\n", i, r.from, r.to);
-      } else {
-        Serial.println(F("usage: r<servo> <from> <to>   e.g. r1 30 150"));
-      }
-      break;
-    }
-
-    case '+':
-      setStroke(strokeMs - 50);
-      Serial.printf("stroke: %d ms\n", strokeMs);
-      break;
-
-    case '-':
-      setStroke(strokeMs + 50);
-      Serial.printf("stroke: %d ms\n", strokeMs);
-      break;
-
-    case 'p':
-      printState();
-      break;
-
-    case 'w':
-      printWifiStatus();
-      break;
-
-    case 'h':
-    case '?':
-      printHelp();
-      break;
-
-    default:
-      Serial.printf("unknown command: '%s'  (h for help)\n", cmd.c_str());
-      break;
-  }
+// Carries out what a command asked for. client 0 is the serial console.
+static void apply(uint16_t fx, uint32_t client, const char* line) {
+  using namespace control;
+  if (fx & E_ATTACH) { attachServos(); writeServos(lastWings); }
+  if (fx & E_DETACH) detachServos();
+  if (fx & E_SAVE)   { settingsDirty = true; dirtySinceMs = millis(); }
+  if (fx & E_CHANGED) stateDirty = true;
+  if (fx & E_AUTOSTOP) Serial.println(F("[safety] auto-stop: phone link lost"));
+  if (fx & E_PRINT_STATE) printState();
+  if (fx & E_PRINT_WIFI)  printWifiStatus();
+  if (fx & E_HELP)        printHelp();
+  if (client == 0 && (fx & E_BAD)) Serial.printf("unknown command: '%s'  (h for help)\n", line);
+  else if (client == 0 && (fx & E_CHANGED)) Serial.printf("ok: %s %s\n", MODE_NAMES[ctl.mode], DRIVE_NAMES[ctl.drive]);
 }
 
 static void pollSerial() {
-  static String buf;
+  static char buf[control::MAX_LINE];
+  static size_t len = 0;
+  static bool tooLong = false;
   while (Serial.available()) {
     char ch = (char)Serial.read();
     if (ch == '\n' || ch == '\r') {
-      if (buf.length()) {
-        handleCommand(buf);
-        buf = "";
-      }
-    } else if (buf.length() < 32) {
-      buf += ch;
+      buf[len] = 0;
+      if (tooLong) Serial.println(F("line too long, ignored"));
+      else if (len) apply(ctl.command(buf, 0, millis()), 0, buf);
+      len = 0;
+      tooLong = false;
+    } else if (len < sizeof buf - 1) {
+      buf[len++] = ch;
+    } else {
+      tooLong = true;   // never act on a truncated line: it could parse as something else
     }
   }
 }
-
 
 // ---------------------------------------------------------------- web
-// Every endpoint answers with the full state, so the browser stays in sync from
-// a single round trip instead of a command plus a follow-up poll.
-static void sendState() {
-  char buf[320];
-  snprintf(buf, sizeof(buf),
-           "{\"a1\":%d,\"a2\":%d,\"p1\":%d,\"p2\":%d,"
-           "\"r1f\":%d,\"r1t\":%d,\"r2f\":%d,\"r2t\":%d,"
-           "\"mode\":\"%s\",\"stroke\":%d,\"smin\":%d,\"smax\":%d,"
-           "\"attached\":%s}",
-           angle1, angle2, SERVO1_PIN, SERVO2_PIN,
-           range1.from, range1.to, range2.from, range2.to,
-           modeName(mode), strokeMs, STROKE_MS_MIN, STROKE_MS_MAX,
-           attached ? "true" : "false");
-  server.send(200, "application/json", buf);
-}
-
-// Returns fallback when the arg is absent so a malformed request cannot move a
-// servo to an unintended angle.
-static int argInt(const char* name, int fallback) {
-  if (!server.hasArg(name)) return fallback;
-  return server.arg(name).toInt();
-}
-
-static void handleRoot() {
-  server.send_P(200, "text/html", INDEX_HTML);
-}
-
-static void handleServo() {
-  int i = argInt("i", 0);
-  int a = argInt("a", 90);
-  if (i == 1 || i == 2) {
-    mode = MODE_IDLE;
-    if (!attached) attachServos();
-    writeServo(i, a);
-  }
-  sendState();
-}
-
-static void handleBoth() {
-  mode = MODE_IDLE;
-  if (!attached) attachServos();
-  writeBoth(argInt("a", 90));
-  sendState();
-}
-
-static void handleRange() {
-  int i = argInt("i", 0);
-  if (i == 1 || i == 2) {
-    Range& r = rangeFor(i);
-    setRange(i, argInt("from", r.from), argInt("to", r.to));
-
-    // While holding, move the servo to the end being edited so the range can
-    // be set by eye against the real linkage. Sweep and endpoints pick the new
-    // values up on their own next tick, so they are left alone.
-    String pv = server.arg("preview");
-    if ((mode == MODE_IDLE || mode == MODE_CENTER) && (pv == "from" || pv == "to")) {
-      if (!attached) attachServos();
-      writeServo(i, pv == "from" ? r.from : r.to);
-    }
-  }
-  sendState();
-}
-
-static void handleMode() {
-  String m = server.arg("m");
-  if (!attached) attachServos();
-  if      (m == "sweep")     { startSweep(); }
-  else if (m == "endpoints") { startEndpoints(); }
-  else if (m == "center")    { mode = MODE_CENTER; writeBoth(90); }
-  else                       { mode = MODE_IDLE; }
-  Serial.printf("[web] mode -> %s\n", modeName(mode));
-  sendState();
-}
-
-static void handleSpeed() {
-  setStroke(argInt("ms", strokeMs));
-  sendState();
-}
-
-static void handleAttach() {
-  if (argInt("on", 1)) {
-    attachServos();
+static void onWsEvent(AsyncWebSocket*, AsyncWebSocketClient* client, AwsEventType type,
+                      void* arg, uint8_t* data, size_t len) {
+  InMsg m{};
+  m.client = client->id();
+  if (type == WS_EVT_CONNECT) {
+    m.kind = K_CONNECT;
+  } else if (type == WS_EVT_DISCONNECT) {
+    m.kind = K_DISCONNECT;
+  } else if (type == WS_EVT_DATA) {
+    // Only whole, single-frame text commands. Anything else is not ours.
+    AwsFrameInfo* info = (AwsFrameInfo*)arg;
+    bool whole = info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT;
+    if (!whole || len >= sizeof m.text) return;
+    m.kind = K_MSG;
+    memcpy(m.text, data, len);
+    m.text[len] = 0;
   } else {
-    mode = MODE_IDLE;
-    detachServos();
+    return;
   }
-  sendState();
+  // Full queue: drop. A lost disconnect is still caught by the 1 s auto-stop.
+  xQueueSend(inbox, &m, 0);
+}
+
+static void drainInbox() {
+  InMsg m;
+  while (xQueueReceive(inbox, &m, 0) == pdTRUE) {
+    if (m.kind == K_MSG)             apply(ctl.command(m.text, m.client, millis()), m.client, m.text);
+    else if (m.kind == K_DISCONNECT) apply(ctl.disconnected(m.client), m.client, "");
+    else                             sendState(m.client);
+  }
 }
 
 static void printWifiStatus() {
@@ -544,57 +335,14 @@ static void startWifi() {
 }
 
 static void startServer() {
-  server.on("/",            handleRoot);
-  server.on("/api/state",   sendState);
-  server.on("/api/servo",   handleServo);
-  server.on("/api/both",    handleBoth);
-  server.on("/api/range",   handleRange);
-  server.on("/api/mode",    handleMode);
-  server.on("/api/speed",   handleSpeed);
-  server.on("/api/attach",  handleAttach);
-  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
+    r->send(200, "text/html", (const uint8_t*)INDEX_HTML, strlen(INDEX_HTML));
+  });
+  server.onNotFound([](AsyncWebServerRequest* r) { r->send(404, "text/plain", "not found"); });
   server.begin();
-  Serial.println(F("http server up on port 80"));
-}
-
-// ---------------------------------------------------------------- motion
-// Cosine profile: 0 at "from", 1 at "to". The wing eases into each end and
-// reverses smoothly instead of slamming the linkage at full speed, which reads
-// as a natural flap and is far kinder to plastic gears than a triangle wave.
-static float strokePos(float phase) {
-  return 0.5f - 0.5f * cosf(2.0f * PI * phase);
-}
-
-static void runSweep() {
-  unsigned long now = millis();
-  unsigned long dt = now - lastSweepMs;
-  if (dt < SWEEP_TICK_MS) return;
-  lastSweepMs = now;
-
-  // A page load can stall the loop for tens of ms. Resume from where the wings
-  // are rather than skipping ahead and lurching to catch up.
-  if (dt > 100) dt = SWEEP_TICK_MS;
-
-  sweepPhase += dt / (2.0f * strokeMs);
-  sweepPhase -= floorf(sweepPhase);
-
-  // One shared phase drives both servos, so they reach their ends together
-  // even when one range is much wider than the other.
-  float p = strokePos(sweepPhase);
-  write1(range1.from + (range1.to - range1.from) * p);
-  write2(range2.from + (range2.to - range2.from) * p);
-}
-
-static void runEndpoints() {
-  unsigned long now = millis();
-  if (lastEndpointMs != 0 && now - lastEndpointMs < 1000) return;
-  lastEndpointMs = now;
-
-  endpointAtTo = !endpointAtTo;
-  write1(endpointAtTo ? range1.to : range1.from);
-  write2(endpointAtTo ? range2.to : range2.from);
-  Serial.printf("endpoint -> %s  (servo1 %d, servo2 %d)\n",
-                endpointAtTo ? "to" : "from", angle1, angle2);
+  Serial.println(F("http + websocket server up on port 80"));
 }
 
 // ---------------------------------------------------------------- arduino
@@ -620,7 +368,7 @@ void setup() {
   delay(200);
 
   Serial.println();
-  Serial.println(F("ESP32-C3 Super Mini + HW-566 - FLOATY flap servos boot"));
+  Serial.println(F("ESP32-C3 Super Mini + HW-566 - FLOATY flap console boot"));
 
   // A reboot takes the AP down and drops every phone, which looks exactly like
   // flaky WiFi. Servo current sagging the 5V supply is the usual culprit.
@@ -628,7 +376,8 @@ void setup() {
     Serial.println(F("!! last reset was a BROWNOUT: servos sagged the 5V supply"));
   }
 
-  loadSettings();
+  inbox = xQueueCreate(32, sizeof(InMsg));
+  ctl.begin(loadSettings());
 
   // ESP32Servo needs timers allocated before attach()
   ESP32PWM::allocateTimer(0);
@@ -636,12 +385,11 @@ void setup() {
   ESP32PWM::allocateTimer(2);
   ESP32PWM::allocateTimer(3);
 
-  // Boot parked and holding, not sweeping: with a linkage attached, a
-  // mechanism that starts flapping the moment power is applied is a hazard.
+  // Boot holding each wing at its Manual reference, stopped: with a linkage
+  // attached, a mechanism that starts flapping at power-on is a hazard.
   attachServos();
-  parkAtMid();
-  mode = MODE_IDLE;
-  delay(500);
+  lastWings = ctl.eng.step(0, ctl.s.cycleMs);
+  writeServos(lastWings);
 
   printHelp();
   printState();
@@ -672,20 +420,16 @@ static void reportClients() {
     lastCount = n;
     Serial.printf("[wifi] clients connected: %d\n", n);
   }
+  ws.cleanupClients();   // same 1 s cadence; frees sockets of vanished phones
 }
 
 void loop() {
   heartbeat();
   pollSerial();
-  reportClients();
-  server.handleClient();
+  drainInbox();
+  apply(ctl.tick(millis()), 0, "");
+  runMotion();
+  broadcastState();
   saveSettingsIfDue();
-
-  switch (mode) {
-    case MODE_SWEEP:     runSweep();     break;
-    case MODE_ENDPOINTS: runEndpoints(); break;
-    case MODE_CENTER:
-    case MODE_IDLE:
-    default:                             break;
-  }
+  reportClients();
 }
